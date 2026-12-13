@@ -15,41 +15,33 @@ Usage:
 """
 
 import random
-import re
 from collections import defaultdict
 from pathlib import Path
 
 import cv2
 import torch
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from crop import DATA_DIR, IMAGE_SUFFIXES
-from profiles import load_image
+from crop import DATA_DIR
+from minima import load_image
 
 SPLITS = ("train", "val", "test")
-# Board id at the start of a file name, e.g. "Eiche2" for Eiche2oben_B.jpg and
-# Eiche2gehobelt_B.jpg; pass as group_pattern to keep the files of one board together.
-BOARD_PATTERN = r"^\D+\d+"
 
 
 def list_images(data_dir=DATA_DIR / "preprocessed_data"):
-    """Return all image paths under data_dir, sorted."""
-    return sorted(path for path in Path(data_dir).rglob("*")
-                  if path.suffix.lower() in IMAGE_SUFFIXES)
+    """Return all JPG image paths under data_dir, sorted."""
+    return sorted(Path(data_dir).rglob("*.jpg"))
 
 
-def split_files(files, val_fraction=0.2, test_fraction=0.2, assignments=None,
-                seed=0, group_pattern=None):
+def split_files(files, val_fraction=0.2, test_fraction=0.2, assignments=None, seed=0):
     """Assign each file to "train", "val" or "test"; returns {split: [paths]}.
 
     assignments maps a file name (e.g. "Eiche2oben_B.jpg") or path to a split
     and fixes that file to it. All other files are split randomly, separately
     per species (parent folder), so every species is spread over the splits
     by the given fractions as far as the number of its files allows.
-    By default each file is split on its own, so the two sides of a board can
-    end up in different splits. Files whose names share the same match of
-    group_pattern always go to the same split; pass BOARD_PATTERN to keep the
-    files of one board (e.g. "Eiche2") together.
+    Each file is split on its own, so the two sides of a board can end up in
+    different splits.
     """
     assignments = {Path(key).name: split for key, split in (assignments or {}).items()}
     unknown = set(assignments.values()) - set(SPLITS)
@@ -57,25 +49,23 @@ def split_files(files, val_fraction=0.2, test_fraction=0.2, assignments=None,
         raise ValueError(f"Unknown split(s) {unknown}, use one of {SPLITS}")
 
     result = {split: [] for split in SPLITS}
-    groups = defaultdict(list)
+    by_species = defaultdict(list)
     for path in map(Path, files):
         if path.name in assignments:
             result[assignments[path.name]].append(path)
-            continue
-        match = re.match(group_pattern, path.name) if group_pattern else None
-        groups[path.parent.name, match.group() if match else path.name].append(path)
+        else:
+            by_species[path.parent.name].append(path)
 
-    by_species = defaultdict(list)
-    for (species, _), paths in sorted(groups.items()):
-        by_species[species].append(paths)
     rng = random.Random(seed)
-    for species, species_groups in sorted(by_species.items()):
-        rng.shuffle(species_groups)
-        n = len(species_groups)
+    for species, paths in sorted(by_species.items()):
+        # Sort first so the shuffle depends only on the seed, not the order of files.
+        paths = sorted(paths)
+        rng.shuffle(paths)
+        n = len(paths)
         n_test, n_val = round(n * test_fraction), round(n * val_fraction)
-        for i, paths in enumerate(species_groups):
+        for i, path in enumerate(paths):
             split = "test" if i < n_test else "val" if i < n_test + n_val else "train"
-            result[split].extend(paths)
+            result[split].append(path)
     return {split: sorted(paths) for split, paths in result.items()}
 
 
@@ -91,8 +81,7 @@ class WoodPatchDataset(Dataset):
     class_to_idx; pass the same class_to_idx to all splits. transform is
     called on each patch, a float tensor (3, height, width) in RGB with
     values in [0, 1]; see augment.py.
-    Items are (patch, label); self.locations[i] gives (path, row, col) of
-    item i, row and col being the cell indices of the patch's top-left corner.
+    Items are (patch, label).
     """
 
     def __init__(self, files, class_to_idx, x_patch=1, y_patch=1, x_stride=1,
@@ -113,10 +102,6 @@ class WoodPatchDataset(Dataset):
                               for row in range(0, n_y - y_patch + 1, y_stride)
                               for col in range(0, n_x - x_patch + 1, x_stride))
 
-    @property
-    def locations(self):
-        return [(self.files[image_id], row, col) for image_id, row, col in self.index]
-
     def __len__(self):
         return len(self.index)
 
@@ -130,28 +115,50 @@ class WoodPatchDataset(Dataset):
         return patch, self.labels[image_id]
 
 
-def make_dataloaders(x_patch=1, y_patch=1, batch_size=64, data_dir=DATA_DIR / "preprocessed_data",
-                     val_fraction=0.15, test_fraction=0.15, assignments=None, seed=0,
-                     group_pattern=None, train_transform=None, eval_stride=1,
-                     num_workers=0):
-    """Split the images under data_dir and return {split: DataLoader}.
+def balanced_sampler(dataset):
+    """Return a sampler that draws every species of dataset equally often.
 
-    See split_files for the split arguments. train_transform is applied to
-    training patches only. Training patches use stride 1 and are shuffled;
-    val/test patches use eval_stride cells in both directions (e.g.
-    eval_stride=x_patch gives fewer, less overlapping patches) and keep their
-    order. Each loader's dataset is a WoodPatchDataset, so
-    loaders["test"].dataset.locations maps predictions back to images.
+    Each patch is weighted by 1 / (number of patches of its species), so a
+    species with half as many patches has each of them drawn twice as often.
+    Patches are drawn with replacement; one pass draws len(dataset) patches.
+    """
+    labels = torch.tensor([dataset.labels[image_id] for image_id, _, _ in dataset.index])
+    patches_per_species = torch.bincount(labels)
+    weights = 1.0 / patches_per_species[labels]
+    return WeightedRandomSampler(weights, num_samples=len(dataset), replacement=True)
+
+
+def make_dataloaders(x_patch=1, y_patch=1, batch_size=64,
+                     data_dir=DATA_DIR / "preprocessed_data",
+                     val_fraction=0.15, test_fraction=0.15, assignments=None, seed=0,
+                     train_transform=None, eval_stride=1, num_workers=0):
+    """Split the images under data_dir and return {"train", "val", "test": DataLoader}.
+
+    Splitting: see split_files for val_fraction, test_fraction, assignments
+    and seed.
+
+    Training: patches are taken at every cell (stride 1) and train_transform
+    is applied to them. They are drawn by balanced_sampler, so every species
+    is seen equally often however many patches it has.
+
+    Validation and test: patches are taken every eval_stride cells in both
+    directions (e.g. eval_stride=x_patch gives fewer, less overlapping
+    patches), without transform, in a fixed order.
     """
     files = list_images(data_dir)
-    class_to_idx = {name: i for i, name in enumerate(sorted({p.parent.name for p in files}))}
-    splits = split_files(files, val_fraction, test_fraction, assignments, seed, group_pattern)
-    loaders = {}
-    for split, paths in splits.items():
-        train = split == "train"
-        stride = 1 if train else eval_stride
-        dataset = WoodPatchDataset(paths, class_to_idx, x_patch, y_patch, stride, stride,
-                                   transform=train_transform if train else None)
-        loaders[split] = DataLoader(dataset, batch_size=batch_size, shuffle=train,
-                                    num_workers=num_workers)
+    species = sorted({path.parent.name for path in files})
+    class_to_idx = {name: i for i, name in enumerate(species)}
+    splits = split_files(files, val_fraction, test_fraction, assignments, seed)
+
+    def make_dataset(split, stride, transform=None):
+        return WoodPatchDataset(splits[split], class_to_idx, x_patch=x_patch, y_patch=y_patch,
+                                x_stride=stride, y_stride=stride, transform=transform)
+
+    train_set = make_dataset("train", stride=1, transform=train_transform)
+    loaders = {"train": DataLoader(train_set, batch_size=batch_size,
+                                   sampler=balanced_sampler(train_set),
+                                   num_workers=num_workers)}
+    for split in ("val", "test"):
+        loaders[split] = DataLoader(make_dataset(split, stride=eval_stride),
+                                    batch_size=batch_size, num_workers=num_workers)
     return loaders

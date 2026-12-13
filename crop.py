@@ -14,19 +14,17 @@ from statistics import NormalDist
 import cv2
 import numpy as np
 
-from minima import find_minima
-from profiles import gray_profile, load_image, runs
+from minima import SUM_AXIS, find_minima, get_start_end, load_image
 
 DATA_DIR = Path(__file__).resolve().parent / "data"
-IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".tif", ".tiff", ".bmp"}
 
 
 def crop_all(raw_dir=DATA_DIR / "raw_data", out_dir=DATA_DIR / "preprocessed_data",
-             threshold=0.1, max_gap=50, pattern="*", width_multiple=37,
+             threshold=0.1, max_gap=50, pattern="*.jpg", width_multiple=37,
              confidence=0.9875):
-    """Crop every image under raw_dir to its board and save it under out_dir.
+    """Crop every JPG image under raw_dir to its board and save it under out_dir.
 
-    Only files whose name matches the glob pattern are cropped, e.g. "*_B.*".
+    Only files whose name matches the glob pattern are cropped, e.g. "*_B.jpg".
     The minimum along x nearest the center of the board is used as anchor:
     the board is split into width_multiple-wide column candidates on the grid
     through the anchor, as far out as the board allows. The total brightness
@@ -46,14 +44,14 @@ def crop_all(raw_dir=DATA_DIR / "raw_data", out_dir=DATA_DIR / "preprocessed_dat
     raw_dir, out_dir = Path(raw_dir), Path(out_dir)
     failed = {}
     for path in sorted(raw_dir.rglob(pattern)):
-        if path.suffix.lower() not in IMAGE_SUFFIXES:
-            continue
         try:
             image = load_image(path)
+            # Gray values (0..255) as int64 so large images cannot overflow the sums.
+            gray = cv2.cvtColor(image, cv2.COLOR_BGR2GRAY).astype(np.int64)
             bounds = []
             for axis in ("x", "y"):
-                profile = gray_profile(image, axis)
-                starts, ends = runs(profile > threshold * np.percentile(profile, 95))
+                profile = gray.sum(axis=SUM_AXIS[axis])
+                starts, ends = get_start_end(profile > threshold * np.percentile(profile, 95))
                 if starts.size == 0:
                     raise ValueError(f"No board found along {axis}")
                 # Drop the boundaries between runs that are only a short gap apart.
@@ -74,7 +72,7 @@ def crop_all(raw_dir=DATA_DIR / "raw_data", out_dir=DATA_DIR / "preprocessed_dat
                       x0 + anchor + ((width - anchor) // width_multiple) * width_multiple)
 
             # Total brightness of each column candidate (one width_multiple-wide strip).
-            profile = gray_profile(image[y0:y1, x0:x1], "x")
+            profile = gray[y0:y1, x0:x1].sum(axis=SUM_AXIS["x"])
             strips = profile.reshape(-1, width_multiple).sum(axis=1)
             if strips.size >= 4:
                 # Fit a normal distribution to the inner strips and drop each border
